@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import time
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("SETTLEMENT_DB_PATH", ":memory:")
 
-from app.db import BatchConflict, SettlementStore  # noqa: E402
+from app.db import INT64_MAX, INT64_MIN, BatchConflict, SettlementStore  # noqa: E402
 from app.models import MutationIn, Operation, WeeklyTotalIn  # noqa: E402
 from app.main import create_app  # noqa: E402
 
@@ -403,6 +405,281 @@ def test_concurrent_query_and_commits_threaded(tmp_path):
     assert latest_batch_id(st) == pinned_batch_id + 2
 
 
+# ------------------------------------------------------------------ int64 limits
+def _seed_full_week_both_periods(st: SettlementStore, store_id: str, cents) -> None:
+    for base in (MONDAY - timedelta(days=364), MONDAY):
+        st.apply_batch(
+            [
+                MutationIn(
+                    store_id=store_id,
+                    business_date=base + timedelta(days=i),
+                    amount_cents=cents,
+                    operation=Operation.SET,
+                )
+                for i in range(7)
+            ]
+        )
+
+
+def test_batch_amount_at_int64_boundaries_is_accepted(tmp_path):
+    st = SettlementStore(str(tmp_path / "edge.db"))
+    out = st.apply_batch(
+        [
+            MutationIn(
+                store_id="S1", business_date=MONDAY, amount_cents=INT64_MAX,
+                operation=Operation.SET,
+            ),
+            MutationIn(
+                store_id="S1",
+                business_date=MONDAY + timedelta(days=1),
+                amount_cents=INT64_MIN,
+                operation=Operation.SET,
+            ),
+        ]
+    )
+    assert out.accepted and out.applied == 2
+    assert latest_batch_id(st) == out.batch_id
+
+
+def test_batch_amount_outside_int64_rejected_with_store_and_day(tmp_path):
+    st = SettlementStore(str(tmp_path / "edge2.db"))
+    seed(st, "S1", MONDAY, 1, 100)
+    batch_id_before = latest_batch_id(st)
+
+    # One oversized set, one oversized correct, one in-range valid mutation.
+    # Nothing may be applied and no new batch row may be created.
+    batch = [
+        MutationIn(
+            store_id="S2",
+            business_date=MONDAY,
+            amount_cents=INT64_MAX + 1,
+            operation=Operation.SET,
+        ),
+        MutationIn(
+            store_id="S1",
+            business_date=MONDAY,
+            amount_cents=INT64_MIN - 1,
+            operation=Operation.CORRECT,
+        ),
+        MutationIn(
+            store_id="S3",
+            business_date=MONDAY,
+            amount_cents=7,
+            operation=Operation.SET,
+        ),
+    ]
+    with pytest.raises(BatchConflict) as exc:
+        st.apply_batch(batch)
+    errors = exc.value.errors
+    assert len(errors) == 2
+    by_target = {(e["store_id"], e["business_date"]): e for e in errors}
+    assert ("S2", MONDAY.isoformat()) in by_target
+    assert ("S1", MONDAY.isoformat()) in by_target
+    for err in errors:
+        assert "64-bit" in err["reason"]
+
+    # No daily rows changed: S1 keeps its original value, S2/S3 do not exist.
+    with st._read_snapshot() as (conn, _snapshot):
+        kept = conn.execute(
+            "SELECT net_cents FROM daily_settlements WHERE store_id = 'S1'"
+        ).fetchone()
+        assert kept == (100,)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM daily_settlements WHERE store_id IN ('S2','S3')"
+        ).fetchone() == (0,)
+    # No new batch id was minted for the rejected batch.
+    assert latest_batch_id(st) == batch_id_before
+
+
+def test_oversized_amount_and_semantic_conflict_both_reported(tmp_path):
+    st = SettlementStore(str(tmp_path / "edge3.db"))
+    seed(st, "S1", MONDAY, 1, 100)
+    with pytest.raises(BatchConflict) as exc:
+        st.apply_batch(
+            [
+                # oversized amount (range error)
+                MutationIn(
+                    store_id="S2",
+                    business_date=MONDAY,
+                    amount_cents=INT64_MAX + 1,
+                    operation=Operation.SET,
+                ),
+                # set over an existing row (semantic conflict)
+                MutationIn(
+                    store_id="S1",
+                    business_date=MONDAY,
+                    amount_cents=1,
+                    operation=Operation.SET,
+                ),
+                # retract of a missing row (semantic conflict)
+                MutationIn(
+                    store_id="S4",
+                    business_date=MONDAY,
+                    operation=Operation.RETRACT,
+                ),
+            ]
+        )
+    reasons = {(e["store_id"], e["reason"]) for e in exc.value.errors}
+    assert any("64-bit" in r for _s, r in reasons)
+    assert len(exc.value.errors) == 3
+    assert latest_batch_id(st) == 1
+
+
+def test_weekly_total_survives_sum_overflow_and_keeps_exact_ints(tmp_path):
+    st = SettlementStore(str(tmp_path / "overflow.db"))
+    # Store A: two days whose sum exceeds int64, both periods complete.
+    big_days = [INT64_MAX, 1] + [0] * 5
+    for base in (MONDAY - timedelta(days=364), MONDAY):
+        st.apply_batch(
+            [
+                MutationIn(
+                    store_id="A",
+                    business_date=base + timedelta(days=i),
+                    amount_cents=cents,
+                    operation=Operation.SET,
+                )
+                for i, cents in enumerate(big_days)
+            ]
+        )
+    _seed_full_week_both_periods(st, "B", 100)
+
+    # A non-selected (incomplete) store also carries rows whose SQL SUM would
+    # overflow; it must not be able to break the report.
+    conn = st._connect()
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(
+        "INSERT INTO daily_settlements VALUES (?, ?, ?)",
+        ("NOPE", MONDAY.isoformat(), INT64_MAX),
+    )
+    conn.execute(
+        "INSERT INTO daily_settlements VALUES (?, ?, ?)",
+        ("NOPE", (MONDAY + timedelta(days=1)).isoformat(), 1),
+    )
+    conn.execute("COMMIT")
+    conn.close()
+
+    result = st.weekly_comparison(
+        WeeklyTotalIn(
+            start_monday=MONDAY,
+            end_monday=MONDAY + timedelta(weeks=1),
+            min_store_count=1,
+        )
+    )
+    assert result.found is True
+    assert sorted(s.store_id for s in result.stores) == ["A", "B"]
+    by_store = {s.store_id: s for s in result.stores}
+    expected = INT64_MAX + 1  # == 2**63, outside signed 64-bit range
+    assert by_store["A"].current_net_cents == expected
+    assert by_store["A"].prior_net_cents == expected
+    assert by_store["B"].current_net_cents == 700
+    assert by_store["B"].prior_net_cents == 700
+
+
+def test_weekly_total_cancelling_large_amounts_keeps_small_remainder(tmp_path):
+    st = SettlementStore(str(tmp_path / "cancel.db"))
+    # Huge positives and negatives cancel to 5 cents per week; SQLite SUM would
+    # overflow on the intermediate total but the exact remainder must survive.
+    days = [INT64_MAX, INT64_MAX, -INT64_MAX, -(INT64_MAX - 5)] + [0, 0, 0]
+    for base in (MONDAY - timedelta(days=364), MONDAY):
+        st.apply_batch(
+            [
+                MutationIn(
+                    store_id="A",
+                    business_date=base + timedelta(days=i),
+                    amount_cents=cents,
+                    operation=Operation.SET,
+                )
+                for i, cents in enumerate(days)
+            ]
+        )
+    result = st.weekly_comparison(
+        WeeklyTotalIn(
+            start_monday=MONDAY,
+            end_monday=MONDAY + timedelta(weeks=1),
+            min_store_count=1,
+        )
+    )
+    assert result.found is True
+    (store_a,) = result.stores
+    assert store_a.current_net_cents == 5
+    assert store_a.prior_net_cents == 5
+
+
+def test_weekly_total_does_not_load_all_rows_at_once(tmp_path):
+    """The totals pass must stream rows instead of fetchall-ing everything."""
+    st = SettlementStore(str(tmp_path / "stream.db"))
+    _seed_full_week_both_periods(st, "A", 100)
+
+    fetchall_calls = {"n": 0}
+    real_connect = st._connect
+
+    class NoFetchallCursor:
+        def __init__(self, cursor):  # type: ignore[no-untyped-def]
+            self._cursor = cursor
+
+        def fetchall(self):  # type: ignore[no-untyped-def]
+            fetchall_calls["n"] += 1
+            return self._cursor.fetchall()
+
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            return iter(self._cursor)
+
+        def __getattr__(self, name):  # type: ignore[no-untyped-def]
+            return getattr(self._cursor, name)
+
+    class TrackingConnection:
+        def __init__(self, conn):  # type: ignore[no-untyped-def]
+            self._conn = conn
+
+        def cursor(self, *a, **k):  # type: ignore[no-untyped-def]
+            return NoFetchallCursor(self._conn.cursor(*a, **k))
+
+        def __getattr__(self, name):  # type: ignore[no-untyped-def]
+            attr = getattr(self._conn, name)
+            if name == "execute":
+                # execute() itself returns a cursor on the sqlite3 module.
+                def tracked_execute(*a, **k):  # type: ignore[no-untyped-def]
+                    return NoFetchallCursor(attr(*a, **k))
+
+                return tracked_execute
+            return attr
+
+    st._connect = lambda: TrackingConnection(real_connect())  # type: ignore[method-assign]
+    try:
+        result = st.weekly_comparison(
+            WeeklyTotalIn(
+                start_monday=MONDAY,
+                end_monday=MONDAY + timedelta(weeks=1),
+                min_store_count=1,
+            )
+        )
+    finally:
+        st._connect = real_connect  # type: ignore[method-assign]
+    assert result.found is True
+    # No fetchall anywhere in the read path (mask pass and sums pass included).
+    assert fetchall_calls["n"] == 0
+
+
+def test_legacy_database_opens_and_works_directly(tmp_path):
+    """A database created by the previous release (same schema) needs no migration."""
+    import shutil
+
+    legacy = Path(__file__).resolve().parents[1] / "data" / "settlements.sqlite3"
+    db_path = tmp_path / "legacy.db"
+    shutil.copy(legacy, db_path)
+    st = SettlementStore(str(db_path))  # must not alter/recreate the schema
+    seed_two_periods(st, "S1", 1, 100)
+    result = st.weekly_comparison(
+        WeeklyTotalIn(
+            start_monday=MONDAY,
+            end_monday=MONDAY + timedelta(weeks=1),
+            min_store_count=1,
+        )
+    )
+    assert result.found is True
+    assert result.stores[0].current_net_cents == 700
+
+
 # ------------------------------------------------------------------ HTTP API
 def test_api_validation(tmp_path):
     app = create_app(str(tmp_path / "api.db"))
@@ -567,6 +844,92 @@ def test_duplicate_targets_rejected_at_store_level(tmp_path):
         == "duplicate store_id/business_date within the batch"
     )
     assert latest_batch_id(st) == 0
+
+
+def test_api_oversized_amount_returns_409_and_report_returns_exact_ints(tmp_path):
+    app = create_app(str(tmp_path / "api4.db"))
+    client = TestClient(app)
+    store = app.state.store
+    # Two fully reported stores, one with amounts summing past int64.
+    big_days = [INT64_MAX, 1] + [0] * 5
+    for base in (MONDAY - timedelta(days=364), MONDAY):
+        store.apply_batch(
+            [
+                MutationIn(
+                    store_id="A",
+                    business_date=base + timedelta(days=i),
+                    amount_cents=cents,
+                )
+                for i, cents in enumerate(big_days)
+            ]
+        )
+        store.apply_batch(
+            [
+                MutationIn(
+                    store_id="B",
+                    business_date=base + timedelta(days=i),
+                    amount_cents=100,
+                )
+                for i in range(7)
+            ]
+        )
+
+    # /batches: an out-of-int64 single net amount rejects the whole batch as 409.
+    rejected = client.post(
+        "/batches",
+        json={
+            "mutations": [
+                {
+                    "store_id": "A",
+                    "business_date": MONDAY.isoformat(),
+                    "amount_cents": INT64_MAX + 1,
+                    "operation": "correct",
+                }
+            ]
+        },
+    )
+    assert rejected.status_code == 409
+    body = rejected.json()
+    assert body["accepted"] is False
+    err = body["errors"][0]
+    assert err["store_id"] == "A"
+    assert err["business_date"] == MONDAY.isoformat()
+    assert "64-bit" in err["reason"]
+
+    # The settlement was not changed and no new batch id was created.
+    before = client.get("/health").json()["snapshot_id"]
+    again = client.post(
+        "/batches",
+        json={
+            "mutations": [
+                {
+                    "store_id": "A",
+                    "business_date": MONDAY.isoformat(),
+                    "amount_cents": INT64_MIN - 1,
+                    "operation": "correct",
+                }
+            ]
+        },
+    )
+    assert again.status_code == 409
+    assert client.get("/health").json()["snapshot_id"] == before
+
+    # /reports/weekly-total: 200 with the exact beyond-64-bit integer in JSON.
+    resp = client.post(
+        "/reports/weekly-total",
+        json={
+            "start_monday": MONDAY.isoformat(),
+            "end_monday": (MONDAY + timedelta(weeks=1)).isoformat(),
+            "min_store_count": 1,
+        },
+    )
+    assert resp.status_code == 200
+    report = resp.json()
+    assert report["found"] is True
+    store_a = next(s for s in report["stores"] if s["store_id"] == "A")
+    # JSON ints have no precision cap; the exact cents value must survive.
+    assert store_a["current_net_cents"] == INT64_MAX + 1
+    assert store_a["prior_net_cents"] == INT64_MAX + 1
 
 
 def test_api_found_report_shape(tmp_path):

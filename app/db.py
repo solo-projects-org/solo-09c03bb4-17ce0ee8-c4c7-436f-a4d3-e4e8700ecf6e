@@ -20,6 +20,12 @@ from .models import (
 
 PRIOR_SHIFT_DAYS = 364
 
+# SQLite INTEGER is a signed 64-bit value; anything outside this range cannot
+# be stored in net_cents. Pydantic accepts arbitrary-size ints, so the limit is
+# enforced where the batch is validated and reported per offending mutation.
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+
 
 class BatchConflict(Exception):
     """Raised when a batch is semantically invalid and must be rejected as a whole."""
@@ -224,6 +230,23 @@ class SettlementStore:
                 )
                 continue
             seen.add(key)
+            if m.operation is not Operation.RETRACT:
+                amount = m.amount_cents
+                if amount is None or amount < INT64_MIN or amount > INT64_MAX:
+                    errors.append(
+                        {
+                            "store_id": m.store_id,
+                            "business_date": m.business_date.isoformat(),
+                            "operation": m.operation.value,
+                            "reason": (
+                                "amount_cents must be a signed 64-bit integer"
+                                f" ({INT64_MIN}..{INT64_MAX})"
+                            ),
+                        }
+                    )
+                    # No point probing the row state for an amount the schema
+                    # cannot hold; the batch is rejected either way.
+                    continue
             row = conn.execute(
                 "SELECT 1 FROM daily_settlements WHERE store_id = ? AND business_date = ?",
                 (m.store_id, m.business_date.isoformat()),
@@ -427,28 +450,38 @@ class SettlementStore:
     ) -> dict[str, tuple[int, int]]:
         if not store_ids:
             return {}
+        wanted = set(store_ids)
         prior_end = prior_start + (current_end - current_start)
-        rows = conn.execute(
+        cur_start_s = current_start.isoformat()
+        cur_end_s = current_end.isoformat()
+        prior_start_s = prior_start.isoformat()
+        prior_end_s = prior_end.isoformat()
+
+        # Rows are streamed one settlement at a time (never fetchall), so a full
+        # 52-week window does not load every detail into Python at once. Totals
+        # are accumulated with Python ints on purpose: SQLite SUM() works in
+        # signed 64-bit arithmetic and raises "integer overflow" once an
+        # intermediate total leaves that range -- including the case where large
+        # positives and negatives cancel back to a few cents. Python ints keep
+        # full precision, so totals beyond 64 bits still come back exactly in
+        # the original integer-cents fields. Non-selected stores are skipped.
+        current_sum: dict[str, int] = defaultdict(int)
+        prior_sum: dict[str, int] = defaultdict(int)
+        for store_id, business_date, net_cents in conn.execute(
             """
-            SELECT store_id,
-                   SUM(CASE WHEN business_date >= ? AND business_date < ? THEN net_cents ELSE 0 END) AS cur,
-                   SUM(CASE WHEN business_date >= ? AND business_date < ? THEN net_cents ELSE 0 END) AS prev
+            SELECT store_id, business_date, net_cents
             FROM daily_settlements
             WHERE business_date >= ? AND business_date < ?
-            GROUP BY store_id
             """,
-            (
-                current_start.isoformat(),
-                current_end.isoformat(),
-                prior_start.isoformat(),
-                prior_end.isoformat(),
-                prior_start.isoformat(),
-                current_end.isoformat(),
-            ),
-        ).fetchall()
-        wanted = set(store_ids)
+            (prior_start_s, cur_end_s),
+        ):
+            if store_id not in wanted:
+                continue
+            if cur_start_s <= business_date < cur_end_s:
+                current_sum[store_id] += int(net_cents)
+            elif prior_start_s <= business_date < prior_end_s:
+                prior_sum[store_id] += int(net_cents)
         return {
-            store_id: (int(cur or 0), int(prev or 0))
-            for store_id, cur, prev in rows
-            if store_id in wanted
+            store_id: (current_sum.get(store_id, 0), prior_sum.get(store_id, 0))
+            for store_id in store_ids
         }
